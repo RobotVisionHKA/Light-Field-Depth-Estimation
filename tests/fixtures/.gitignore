@@ -1,0 +1,2 @@
+# Large CPU golden dumps — regenerate with regenerate.sh, do not commit.
+*.dmp

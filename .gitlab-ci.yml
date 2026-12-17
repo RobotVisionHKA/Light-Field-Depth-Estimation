@@ -1,0 +1,257 @@
+####################################################################
+# GitLab CI for a Kubernetes executor with rootless BuildKit. Image
+# builds use `buildctl-daemonless.sh`; build/ is handed to downstream
+# jobs through the runner cache.
+#
+# Nothing site-specific is written in this file. Set these CI/CD
+# variables in the project or group settings:
+#   RUNNER_TAG           tag of the runner that executes the jobs
+#   DOCKER_REG_ADDRESS   host[:port] of the container registry the
+#                        images are pushed to and pulled from (its TLS
+#                        trust comes from the runner's buildkitd config)
+#   UBUNTU_MIRROR        optional, see the Dockerfile build-arg
+####################################################################
+
+variables:
+  DOXYGEN_OUTPUT_DIR: doxygen
+  REGISTRY_URL: "$DOCKER_REG_ADDRESS"
+  REPO_NAME: "cuda-depth-estimation"
+  BUILDKIT_IMAGE: "moby/buildkit:v0.16.0-rootless"
+
+stages:
+  - lightPreparation
+  - dockerBuild
+  - projectBuild
+  - fullPreparation
+  - dockerDeployBuild
+
+######################  Light Preparation  #######################
+
+lint:
+  stage: lightPreparation
+  image: alpine:3.20
+  variables:
+    KUBERNETES_CPU_REQUEST: "250m"
+    KUBERNETES_CPU_LIMIT: "1"
+    KUBERNETES_MEMORY_REQUEST: "256Mi"
+    KUBERNETES_MEMORY_LIMIT: "2Gi"
+  before_script:
+    - apk add --no-cache clang-extra-tools git
+  script:
+    - echo "Running clang-format for code linting..."
+    - find . \( -name '*.cpp' -o -name '*.h' -o -name '*.cu' -o -name '*.cuh' \) -print | xargs -r clang-format --dry-run --Werror
+  allow_failure: true
+  tags:
+    - $RUNNER_TAG
+
+doxygen:
+  stage: lightPreparation
+  image: "${REGISTRY_URL}/doxygen:1.0.0"
+  variables:
+    KUBERNETES_CPU_REQUEST: "250m"
+    KUBERNETES_CPU_LIMIT: "1"
+    KUBERNETES_MEMORY_REQUEST: "256Mi"
+    KUBERNETES_MEMORY_LIMIT: "2Gi"
+  script:
+    - echo "Generating Doxygen documentation..."
+    - doxygen Doxyfile
+  artifacts:
+    paths:
+      - ${DOXYGEN_OUTPUT_DIR}
+  allow_failure: true
+  tags:
+    - $RUNNER_TAG
+
+dockerBuild:init:
+  stage: lightPreparation
+  image: alpine:3.20
+  variables:
+    KUBERNETES_CPU_REQUEST: "250m"
+    KUBERNETES_CPU_LIMIT: "1"
+    KUBERNETES_MEMORY_REQUEST: "256Mi"
+    KUBERNETES_MEMORY_LIMIT: "2Gi"
+  script:
+    - apk add --no-cache curl
+    - LOWER_PROJECT_NAME=$(echo "$CI_PROJECT_NAME" | tr '[:upper:]' '[:lower:]')
+    - |
+      if [ "$LOWER_PROJECT_NAME" != "$REPO_NAME" ]; then
+        echo "ERROR: lowercase project name '$LOWER_PROJECT_NAME' != REPO_NAME '$REPO_NAME'"
+        exit 1
+      fi
+    - echo "Project name OK."
+    - echo "Checking registry reachability at https://${REGISTRY_URL}/v2/"
+    - curl --silent --fail --insecure --connect-timeout 5 "https://${REGISTRY_URL}/v2/" >/dev/null || (echo "Registry not reachable"; exit 1)
+    - echo "Registry OK."
+  tags:
+    - $RUNNER_TAG
+
+####################  Docker Build  #####################
+
+.buildkit_job:
+  image:
+    name: $BUILDKIT_IMAGE
+    entrypoint: [""]
+  variables:
+    BUILDKITD_FLAGS: "--oci-worker-no-process-sandbox"
+  tags:
+    - $RUNNER_TAG
+
+dockerBuild:build_and_push:
+  extends: .buildkit_job
+  stage: dockerBuild
+  script:
+    - IMAGE_TAG="${REGISTRY_URL}/${REPO_NAME}:${CI_COMMIT_REF_NAME}"
+    - IMAGE_TAG_LATEST="${REGISTRY_URL}/${REPO_NAME}:latest"
+    - |
+      if wget --quiet --spider --no-check-certificate "https://${REGISTRY_URL}/v2/${REPO_NAME}/manifests/${CI_COMMIT_REF_NAME}" 2>/dev/null; then
+        echo "Image $IMAGE_TAG already exists in registry. Skipping build."
+        exit 0
+      fi
+    - echo "Building $IMAGE_TAG"
+    - |
+      CACHE_REF="${REGISTRY_URL}/${REPO_NAME}:buildcache"
+      # Self-contained image: FROM nvidia/cuda:12.8.1-devel-ubuntu22.04 (no BASE_IMAGE arg).
+      # The buildkit runner must be able to pull that base image.
+      buildctl-daemonless.sh build \
+        --frontend dockerfile.v0 \
+        --local context=. \
+        --local dockerfile=. \
+        --opt filename=Dockerfile \
+        ${UBUNTU_MIRROR:+--opt build-arg:UBUNTU_MIRROR=${UBUNTU_MIRROR}} \
+        --import-cache type=registry,ref=${CACHE_REF},registry.insecure=true \
+        --export-cache type=registry,ref=${CACHE_REF},registry.insecure=true \
+        --output type=image,\"name=${IMAGE_TAG},${IMAGE_TAG_LATEST}\",push=true,registry.insecure=true
+  only:
+    - tags
+  retry:
+    max: 1
+  tags:
+    - $RUNNER_TAG
+
+# UBUNTU_MIRROR (CI variable, optional): passed to the Dockerfile's build-arg of the same
+# name when archive/security.ubuntu.com do not resolve; empty = stock sources.
+# Branch images, for testing a change on the cluster before it is tagged. Manual, so a
+# plain push builds nothing. One job builds both the build image (<slug>-<sha>) and the
+# runtime image FROM it (runtime-<slug>-<sha>): unique per commit, so a re-run never
+# overwrites an image someone already runs, and latest / runtime-latest are never touched.
+# The layer cache goes to a branch-scoped ref so a toolchain change on a branch does not
+# evict the tag builds' cache. Runs without the click when the pipeline carries
+# BRANCH_IMAGE=1, e.g. `git push -o ci.variable="BRANCH_IMAGE=1"`.
+dockerBuild:branch_build_and_push:
+  extends: .buildkit_job
+  stage: dockerBuild
+  needs: []
+  rules:
+    - if: '$CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH && $BRANCH_IMAGE == "1"'
+    - if: '$CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
+      when: manual
+      allow_failure: true
+  script:
+    - IMAGE_TAG="${REGISTRY_URL}/${REPO_NAME}:${CI_COMMIT_REF_SLUG}-${CI_COMMIT_SHORT_SHA}"
+    - |
+      if wget --quiet --spider --no-check-certificate "https://${REGISTRY_URL}/v2/${REPO_NAME}/manifests/runtime-${CI_COMMIT_REF_SLUG}-${CI_COMMIT_SHORT_SHA}" 2>/dev/null; then
+        echo "Images for ${CI_COMMIT_REF_SLUG}-${CI_COMMIT_SHORT_SHA} already exist in registry. Skipping build."
+        exit 0
+      fi
+    - echo "Building $IMAGE_TAG"
+    - |
+      buildctl-daemonless.sh build \
+        --frontend dockerfile.v0 \
+        --local context=. \
+        --local dockerfile=. \
+        --opt filename=Dockerfile \
+        ${UBUNTU_MIRROR:+--opt build-arg:UBUNTU_MIRROR=${UBUNTU_MIRROR}} \
+        --import-cache type=registry,ref=${REGISTRY_URL}/${REPO_NAME}:buildcache-${CI_COMMIT_REF_SLUG},registry.insecure=true \
+        --import-cache type=registry,ref=${REGISTRY_URL}/${REPO_NAME}:buildcache,registry.insecure=true \
+        --export-cache type=registry,ref=${REGISTRY_URL}/${REPO_NAME}:buildcache-${CI_COMMIT_REF_SLUG},registry.insecure=true \
+        --output type=image,name=${IMAGE_TAG},push=true,registry.insecure=true
+    - RUNTIME_IMAGE_TAG="${REGISTRY_URL}/${REPO_NAME}:runtime-${CI_COMMIT_REF_SLUG}-${CI_COMMIT_SHORT_SHA}"
+    - echo "Building $RUNTIME_IMAGE_TAG from $IMAGE_TAG"
+    - |
+      buildctl-daemonless.sh build \
+        --frontend dockerfile.v0 \
+        --local context=. \
+        --local dockerfile=. \
+        --opt filename=Dockerfile.runtime \
+        --opt build-arg:BASE_IMAGE=${IMAGE_TAG} \
+        --output type=image,name=${RUNTIME_IMAGE_TAG},push=true,registry.insecure=true
+  retry:
+    max: 1
+  tags:
+    - $RUNNER_TAG
+
+####################  CMake Build  #####################
+
+BuildProject:
+  stage: projectBuild
+  image: "${REGISTRY_URL}/${REPO_NAME}:latest"
+  script:
+    - mkdir -p build
+    - cd build
+    - cmake ..
+    - cmake --build . --parallel $(nproc)
+  cache:
+    key: "build-$CI_PIPELINE_ID"
+    paths:
+      - build/
+    policy: pull-push
+  tags:
+    - $RUNNER_TAG
+  allow_failure: false
+  retry:
+    max: 1
+
+RunTests:
+  stage: fullPreparation
+  image: "${REGISTRY_URL}/${REPO_NAME}:latest"
+  needs:
+    - job: BuildProject
+      artifacts: false
+  cache:
+    key: "build-$CI_PIPELINE_ID"
+    paths:
+      - build/
+    policy: pull
+  script:
+    - cd build
+    # Verification tests skip cleanly when the (uncommitted) CPU dump fixtures are absent.
+    - ctest --output-on-failure
+  tags:
+    - $RUNNER_TAG
+  allow_failure: false
+  retry:
+    max: 1
+
+####################  Deploy Runtime Image  #####################
+
+dockerDeployBuild:runtime_image:
+  extends: .buildkit_job
+  stage: dockerDeployBuild
+  needs:
+    - job: BuildProject
+      artifacts: false
+  cache:
+    key: "build-$CI_PIPELINE_ID"
+    paths:
+      - build/
+    policy: pull
+  script:
+    - RUNTIME_IMAGE_TAG="${REGISTRY_URL}/${REPO_NAME}:runtime-${CI_COMMIT_REF_NAME}"
+    - RUNTIME_IMAGE_TAG_LATEST="${REGISTRY_URL}/${REPO_NAME}:runtime-latest"
+    - |
+      CACHE_REF="${REGISTRY_URL}/${REPO_NAME}:buildcache-runtime"
+      buildctl-daemonless.sh build \
+        --frontend dockerfile.v0 \
+        --local context=. \
+        --local dockerfile=. \
+        --opt filename=Dockerfile.runtime \
+        --opt build-arg:BASE_IMAGE=${REGISTRY_URL}/${REPO_NAME}:latest \
+        --import-cache type=registry,ref=${CACHE_REF},registry.insecure=true \
+        --export-cache type=registry,ref=${CACHE_REF},registry.insecure=true \
+        --output type=image,\"name=${RUNTIME_IMAGE_TAG},${RUNTIME_IMAGE_TAG_LATEST}\",push=true,registry.insecure=true
+  only:
+    - tags
+  retry:
+    max: 1
+  tags:
+    - $RUNNER_TAG

@@ -1,0 +1,112 @@
+# Example settings for the CudaDepthEstimation CLI on the public LiFMCR dataset
+# (scene 01_Plants/01, camera TypeE_40398678, no camera model).
+#
+# The paths below are placeholders relative to the working directory: point them at your
+# copy of the dataset (MLA calibration .xml, folder of processed images) and at an output
+# folder, then run
+#   ./build/bin/CudaDepthEstimation examples/lifmcr_plants01.yaml
+
+input:
+   micro_lens_calibration_file_path: "data/LiFMCR/99_Calibration/02_MLA_Calibration/TypeE_40398678_MLA_Calibration.xml"
+   raw_processed_images_path: "data/LiFMCR/01_Plants/01/TypeE_40398678/1_ImageProcessing/Processed/Processed_color"
+   # Raw frames instead of processed ones: the colour filter array of the images in
+   # raw_processed_images_path (GenICam naming: none | RG | GR | GB | BG; LiFMCR raw BMPs are
+   # RG). none = the images are read as they are (default).
+   bayer_pattern: none
+   # Flat-field (devignetting) on the raw Bayer mosaic, BEFORE the demosaic: RVF's flat-field
+   # correction of the camera (16-bit PNG + .json sidecar, written by RVF's photometric
+   # calibration from raw white images). Needs bayer_pattern (or MONO8 raw frames). It keeps
+   # the colour of each Bayer channel (no white balance). Empty = off (default).
+   flat_field_correction_path: ""
+   # CPU-pipeline parity: the preprocessing the classic CPU pipeline's inputs are made with
+   # (the DebayeringImageAndVignettingCorrection Python tool): a raw mosaic white image, or a
+   # folder of raw white images (averaged), applied to the mosaic as clip(raw / (W / max W))
+   # before the demosaic. Bit-exact to the tool. Excludes flat_field_correction_path; combine
+   # with grey_conversion: rgb2gray for the CPU's grey image. Empty = off (default).
+   raw_white_image_path: ""
+   # Grey image for the estimator: auto (default: RGB2GRAY for colour input like the CPU,
+   # BGR2GRAY for a mosaic demosaiced here like RVF's module) | rgb2gray | bgr2gray.
+   grey_conversion: auto
+   # Deprecated: a BGR white image (lfmlacalibration's artificial_white_image.png, raw size)
+   # applied per channel AFTER the demosaic. Use flat_field_correction_path instead.
+   flat_field_image_path: ""
+
+# Optional: which CUDA device(s) run the estimator. Omit or -1 = the default device
+# (device 0 / CUDA_VISIBLE_DEVICES). A single index (e.g. 0) pins all pipeline slots to that
+# GPU; a list like [0, 1] spreads the slots round-robin across those GPUs. Env CDE_CUDA_DEVICE
+# (scalar) overrides. The CLI prints the enumerated device indices at startup.
+cuda_device: -1
+
+camera_model:
+   use_camera_model: false
+
+settings:
+   # smoothFilledDepthMap (~300 ms/image) only meaningfully changes the saved filled-depth maps;
+   # the focused image is essentially unaffected (~0.07/255). Off by default for speed; set true
+   # for full parity with the CPU reference's saved depth maps.
+   smooth_depth_map_after_filling: false
+
+   # Hole-fill method for cp_fillDepth (Env CDE_FILL_METHOD overrides):
+   #   pushpull  O(N) pyramid fill — complete coverage (every pixel), smooth/plausible depth,
+   #             ~0.7 ms. Eliminates TF artifacts in large homogeneous regions (fills the 40%
+   #             of holes the radius scan can't reach). (default)
+   #   radius    CPU-parity inverse-distance scan; tunable via fill_depth_radius (35 = exact CPU
+   #             parity, 17 = faster, 0 = skip). Leaves holes in large uniform areas.
+   #   none      Skip the fill entirely.
+   fill_method: pushpull
+
+   # Fill radius used only when fill_method: radius. 35 = CPU parity. Env CDE_FILL_RADIUS overrides.
+   fill_depth_radius: 35
+
+   # How many times cp_fillDepth runs back-to-back. Extra passes let the radius method fill holes
+   # whose neighborhood only became valid through the previous pass; push-pull already reaches
+   # every pixel in one pass, so >1 is a no-op there. Env CDE_FILL_ITERATIONS overrides.
+   fill_depth_iterations: 1
+
+   # CP outlier-removal factors (both 4 = CPU reference). The variance test invalidates a pixel
+   # when var > factor * depth^4; the neighborhood test when its squared deviation from the
+   # neighborhood mean exceeds factor * neighborhood variance. Larger = more permissive (fewer
+   # pixels dropped). Env CDE_OUTLIER_FAC / CDE_OUTLIER_VAR_FAC override.
+   outlier_removal_factor: 4.0
+   outlier_variance_removal_factor: 4.0
+
+   # Radius of the optional post-fill smoothing (only used when
+   # smooth_depth_map_after_filling: true): median then mean over a (2r+1)x(2r+1) window.
+   # 5 = CPU reference (11x11); supported range 1..10. Env CDE_SMOOTH_RADIUS overrides.
+   smooth_filter_radius: 5
+
+   # Resolution divider for the outputs (CP depth map + totally-focused image):
+   # out = ceil(raw/divider) per dimension. 2 = CPU reference resolution; 1 = full raw resolution
+   # (~4x the CP/TF compute and memory). Minimum 1. Env CDE_RES_DIV overrides.
+   depth_image_resolution_divider: 2
+
+saving:
+   output_path: "output/01_Plants/01/TypeE_40398678"
+   store_central_perspective_depth_maps_ply: false
+   store_central_perspective_depth_maps_png: true
+   store_raw_depth_maps_ply: false
+   store_intensity_images: true
+   # Also the colour totally-focused image (Images_Focused_color / <stream>_lf_focus_color,
+   # BGR8). Default false.
+   store_color_intensity_images: false
+   store_depth_map_variances: true
+   # GPU-specific: also emit the colormapped *_color depth/variance PNGs. Default false (faster:
+   # ~3 fewer encodes/image). Set true for parity with the CPU reference run's output set.
+   store_color_coded_maps: false
+   # The preprocessed frames (flat-field on the raw mosaic, demosaic) as PNG in
+   # Images_Preprocessed/, optionally cropped ([x, y, w, h] in raw pixels, [] = whole frame)
+   # and downscaled by an integer factor (k x k area mean). Only the stored images: the depth
+   # estimation always runs on the full raw raster of its MLA calibration. Default false.
+   store_preprocessed_images: false
+   preprocessed_crop: []
+   preprocessed_scale: 1
+
+# GPU-specific pipeline resource knobs (tunable to adapt to different machines/GPUs). The driver
+# overlaps image decode (loaders) and PNG encode+write (savers) with the GPU compute. Env vars
+# CDE_LOADERS / CDE_SAVERS override these at runtime. Sensible defaults if this block is absent.
+pipeline:
+   loader_threads: 2   # prefetch+decode upcoming images; one keeps up, two cover NFS latency spikes
+   saver_threads: 2    # background PNG encode+write; two is the measured knee on a 36-core host
+   depth: 3            # frame slots (device-buffer sets); saver downloads slot N while compute runs
+                       # N+1, so the device->host copy overlaps compute. ~0.5 GB VRAM/slot; lower this
+                       # on a smaller GPU. Env CDE_DEPTH overrides. Default = saver_threads + 1.

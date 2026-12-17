@@ -1,0 +1,16 @@
+# Build and install trees
+/build/
+/build-*/
+/build_*/
+/cmake-build-*/
+
+# Generated documentation
+/doxygen/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Local output
+*.log

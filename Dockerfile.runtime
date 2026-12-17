@@ -1,0 +1,16 @@
+# GPU depth-estimation runtime image.
+#
+# The build image (Dockerfile) now self-builds and installs the package + CLI to
+# /opt/CudaDepthEstimation, so the runtime image only needs that image with the CLI on PATH:
+#   docker run --rm --gpus all cuda-depth-estimation:runtime CudaDepthEstimation <settings.yaml>
+#
+# A genuinely slim image (multi-stage COPY --from onto nvidia/cuda:<ver>-runtime-ubuntu22.04
+# carrying just the CLI + OpenCV/CUDA runtime libs, no -devel toolkit) is a planned follow-up.
+# BASE_IMAGE: the build image from `Dockerfile`, by local tag or by registry reference, e.g.
+#   docker build -t cuda-depth-estimation:latest .
+#   docker build -f Dockerfile.runtime --build-arg BASE_IMAGE=<registry>/cuda-depth-estimation:<tag> .
+ARG BASE_IMAGE=cuda-depth-estimation:latest
+FROM ${BASE_IMAGE}
+
+# The build image installs the CLI here; put it on PATH.
+ENV PATH="/opt/CudaDepthEstimation/bin:${PATH}"

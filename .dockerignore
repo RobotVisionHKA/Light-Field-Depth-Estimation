@@ -1,0 +1,20 @@
+# Keep the Docker build context small: the multi-stage Dockerfile does `COPY . /src`, so
+# everything not needed to configure/build the project should be excluded here.
+
+# Version control / CI / IDE
+.git
+.gitlab-ci.yml
+.idea
+*.iml
+
+# All CMake build + install trees (native and docker); see docs/export-and-install.md
+build/
+build_*/
+build-*/
+cmake-build-*/
+
+# Generated docs
+/doxygen
+
+# CPU golden dumps for the verification tests (large, gitignored; not needed to build)
+tests/fixtures/**/*.dmp

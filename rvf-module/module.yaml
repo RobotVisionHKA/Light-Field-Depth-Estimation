@@ -1,0 +1,155 @@
+# RVF external-module bundle manifest for the CUDA light-field depth estimator.
+# RVF parses this WITHOUT dlopening the library; the generic panel renders one
+# control per config entry and passes the values to rvf_xmod_create() as
+# string key/values. See the RVF docs: docs/external-modules.md.
+id: lf_depth
+name: Light-Field Depth (CUDA)
+version: "1.3.0"
+library: librvf_module.so
+# Outputs record as <camera>_lf_<output>/ (depth, variance, focus, focus_color).
+stream_prefix: lf
+config:
+  # Optional: the estimator's YAML settings file (schema of the CLI
+  # `CudaDepthEstimation <settings.yaml>`, e.g. examples/lifmcr_plants01.yaml).
+  # When set, the file supplies the MLA calibration, the settings: block, the
+  # Bayer pattern and the flat-field image, and the entries below for those are
+  # ignored (color / emit_variance / double_web / apply_flat_field still apply).
+  # Its cuda_device picks the GPU when RVF does not. Relative paths in the file
+  # resolve against the file's directory. Its camera_model: block switches the
+  # plenoptic camera model 3.0 on (there is no per-key entry for it).
+  - key: settings_file
+    type: string
+    label: Settings file (YAML, overrides the entries below)
+    default: ""
+
+  # Required (unless the settings file names it). Absolute path, or relative to
+  # this bundle directory (a bundle may ship per-camera calibrations under calib/).
+  - key: calibration_xml
+    type: string
+    label: MLA calibration XML
+    default: ""
+
+  # Output resolution: depth/variance/focus are ceil(raw/divider) per dimension.
+  # 2 = CPU reference resolution, 1 = full raw resolution (~4x CP/TF compute).
+  - key: resolution_divider
+    type: float
+    label: Output resolution divider
+    default: 2.0
+    min: 1.0
+    max: 8.0
+
+  # cp_fillDepth hole fill. pushpull = complete O(N) pyramid fill (default);
+  # radius = CPU-parity inverse-distance scan (uses fill_radius); none = skip.
+  - key: fill_method
+    type: enum
+    label: Hole-fill method
+    choices: [pushpull, radius, none]
+    default: pushpull
+
+  - key: fill_radius
+    type: int
+    label: Fill radius (radius method; 35 = CPU parity)
+    default: 17
+    min: 0
+    max: 64
+
+  - key: fill_iterations
+    type: int
+    label: Fill iterations (radius method only)
+    default: 1
+    min: 1
+    max: 8
+
+  # CP outlier removal (both 4 = CPU reference; larger = more permissive).
+  - key: outlier_removal_factor
+    type: float
+    label: Outlier neighborhood factor
+    default: 4.0
+    min: 0.0
+    max: 64.0
+
+  - key: outlier_variance_removal_factor
+    type: float
+    label: Outlier variance factor
+    default: 4.0
+    min: 0.0
+    max: 64.0
+
+  - key: smooth_after_filling
+    type: bool
+    label: Smooth depth map after filling
+    default: false
+
+  - key: smooth_radius
+    type: int
+    label: Post-fill smoothing radius (5 = 11x11)
+    default: 5
+    min: 1
+    max: 10
+
+  # Stereo ring cap: -1 = all rings (full quality); fewer = faster.
+  - key: max_rings
+    type: int
+    label: Max stereo rings (-1 = all)
+    default: -1
+    min: -1
+    max: 64
+
+  - key: double_web
+    type: bool
+    label: Double epipolar web (CPU-reference behaviour)
+    default: true
+
+  # true: BGR8 input, emits the color totally-focused output.
+  # false: MONO8 input, no focus_color channel.
+  - key: color
+    type: bool
+    label: Color input + focus_color output
+    default: true
+
+  # Raw input: GenICam colour filter array of the incoming frames. Set it only
+  # when the module gets the raw mosaic as MONO8 (a standalone host, or a colour
+  # sensor recorded as Mono8); inside RVF keep `none` - RVF demosaics camera
+  # streams itself, or, with the flat-field correction below, hands over the raw
+  # mosaic with its pattern (RAW8 input).
+  - key: bayer_pattern
+    type: enum
+    label: Bayer pattern of the raw input
+    choices: [none, RG, GR, GB, BG]
+    default: none
+
+  # Legacy flat-field: the camera's white image (lfmlacalibration
+  # WhiteImageGeneration/artificial_white_image.png, raw size, BGR), applied per
+  # channel after the demosaic with RVF's semantics (gain = brightest lit value /
+  # white, 1 where unlit) so the exposure is kept. Prefer the RVF flat-field
+  # correction below, which RVF fills from the camera's calibration store. Empty = off.
+  - key: flat_field_image
+    type: string
+    label: Flat-field white image (legacy, empty = off)
+    default: ""
+
+  # Off when the source is already flat-field corrected (e.g. the `corrected`
+  # stream of RVF's photometric module): RVF still exports the camera's
+  # correction by serial, which would then apply a second time.
+  - key: apply_flat_field
+    type: bool
+    label: Apply the flat-field correction
+    default: true
+
+  - key: emit_variance
+    type: bool
+    label: Emit variance output
+    default: true
+
+# Calibration files RVF supplies from the camera's store (by serial): the MLA XML
+# (`calibration_xml` above, adopted as artifact `mla`) and the photometric flat-field
+# correction (RVF PhotometricCalibrationTask: 16-bit PNG + .json sidecar), applied to
+# the raw mosaic before the demosaic (RVF delivers the mosaic as RAW8, needs an RVF
+# with the raw-input extension, 2026-10). Optional: without a stored correction the key
+# stays empty and no flat-field is applied.
+calibration:
+  - key: flat_field_correction
+    artifact: vignetting
+    format: flat_field
+    required: false
+    label: Flat-field correction (photometric calibration)

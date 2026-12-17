@@ -1,0 +1,14 @@
+@PACKAGE_INIT@
+
+# Re-discover the public dependencies of CudaDepthEstimation_lib so the imported
+# targets (CUDA::cudart, OpenCV, pugixml, yaml-cpp) referenced by the exported targets exist
+# in the consuming project.
+include(CMakeFindDependencyMacro)
+find_dependency(CUDAToolkit)
+find_dependency(OpenCV)
+find_dependency(PugiXML)
+find_dependency(yaml-cpp)
+
+include("${CMAKE_CURRENT_LIST_DIR}/CudaDepthEstimationTargets.cmake")
+
+check_required_components(CudaDepthEstimation)
